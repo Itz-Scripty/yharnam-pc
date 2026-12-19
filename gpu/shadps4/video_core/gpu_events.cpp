@@ -51,8 +51,11 @@ const char* EventName(u32 kind) {
 
 bool EventsToFile() {
     static const bool enabled = [] {
-        const char* off = std::getenv("BB_IMAGE_EVENTS");
-        return off == nullptr || off[0] != '0';
+        const char* value = std::getenv("BB_IMAGE_EVENTS");
+        if (value != nullptr && value[0] != '\0') {
+            return value[0] != '0';
+        }
+        return DiagnosticMode(); // file writes only in diagnostic mode by default
     }();
     return enabled;
 }
@@ -150,6 +153,14 @@ void StartFlushThread() {
 
 u64 NextGpuEvent() {
     return gpu_event_counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool DiagnosticMode() {
+    static const bool on = [] {
+        const char* value = std::getenv("BB_DIAG");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
 }
 
 void RecordResourceEvent(GpuResourceEvent kind, u64 uid, VAddr address, u64 size, u64 handle,

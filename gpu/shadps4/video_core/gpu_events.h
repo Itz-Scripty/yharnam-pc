@@ -13,6 +13,12 @@ namespace VideoCore {
 /// The shared timeline: every draw, dispatch, image and buffer event takes the next number.
 u64 NextGpuEvent();
 
+/// True when the expensive diagnostics are on (BB_DIAG=1; the soak script sets it). The
+/// shipping default keeps only what explains a device lost cheaply: the in-memory trails and
+/// the crash-path flush. Individual switches (BB_GPU_CHECKPOINTS_FLUSH, BB_IMAGE_EVENTS,
+/// BB_FRAME_TIMES, BB_DUMP_SHADERS, BB_LOG_BINDINGS) still override their own piece.
+bool DiagnosticMode();
+
 enum class GpuResourceEvent : u32 {
     ImageDestroyed = 0,
     ImageCreated = 1,

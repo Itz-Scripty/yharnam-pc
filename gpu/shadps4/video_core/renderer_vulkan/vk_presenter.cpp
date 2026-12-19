@@ -10,6 +10,7 @@
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/gpu_events.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "bbport_overlay.h"
@@ -26,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <csetjmp>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -773,7 +775,48 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     return frame;
 }
 
+namespace {
+// bbport: frame times for measurements (BB_FRAME_TIMES, default in diagnostic mode): the
+// average and the worst frame since the last line, printed once per 10 s - the numbers an A/B
+// of a diagnostic piece is read from. Frames over a second are stalls (loading), not frames.
+void NoteFrameTime() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_FRAME_TIMES");
+        if (value != nullptr && value[0] != '\0') {
+            return value[0] != '0';
+        }
+        return VideoCore::DiagnosticMode();
+    }();
+    if (!enabled) {
+        return;
+    }
+    static auto last = std::chrono::steady_clock::now();
+    static auto window = last;
+    static u64 frames = 0;
+    static double sum_ms = 0.0;
+    static double worst_ms = 0.0;
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+    last = now;
+    if (ms > 1000.0) {
+        return;
+    }
+    ++frames;
+    sum_ms += ms;
+    worst_ms = std::max(worst_ms, ms);
+    if (now - window >= std::chrono::seconds(10)) {
+        LOG_INFO(Render_Vulkan, "Frame times: avg {:.2f} ms, worst {:.2f} ms over {} frames",
+                 sum_ms / static_cast<double>(frames), worst_ms, frames);
+        window = now;
+        frames = 0;
+        sum_ms = 0.0;
+        worst_ms = 0.0;
+    }
+}
+} // namespace
+
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
+    NoteFrameTime();
     // Free the frame for reuse
     const auto free_frame = [&] {
         if (!is_reusing_frame) {

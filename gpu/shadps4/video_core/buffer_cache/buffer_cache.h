@@ -84,10 +84,15 @@ public:
         return stream_buffer;
     }
 
-    /// bbport: whether a buffer handed out by the cache is still one of its arenas. A binding
-    /// still sampling a destroyed arena is a device lost waiting to happen, with no fault
-    /// address from the driver.
+    /// bbport: whether a buffer handed out by the cache is still live: one of the arenas, or
+    /// the stream buffer (ObtainBuffer returns it for small read-only binds - it is not an
+    /// arena, and counting it dead made every such bind a false positive). A binding still
+    /// sampling a destroyed arena is a device lost waiting to happen, with no fault address
+    /// from the driver.
     bool IsLiveArena(const Buffer* buffer) const {
+        if (buffer == &stream_buffer) {
+            return true;
+        }
         for (const Buffer& arena : arenas) {
             if (&arena == buffer) {
                 return true;

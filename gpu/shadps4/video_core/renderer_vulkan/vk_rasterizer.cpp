@@ -447,6 +447,25 @@ u64 GraphicsShaderHash(const GraphicsPipeline* pipeline) {
     const auto* ps = stages[u32(Shader::SwStage::Fragment)];
     return (vs ? vs->pgm_hash : 0) ^ (ps ? (u64(ps->pgm_hash) << 32) : 0);
 }
+
+/// A warning that repeats on almost every draw: the first few in full, then one line a minute
+/// carrying the running count, so the log stays readable and the disk stays quiet.
+struct RepeatLimiter {
+    std::atomic<u32> count{0};
+    std::atomic<u64> next_second{0};
+
+    bool ShouldLog() {
+        const u32 n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8) {
+            return true;
+        }
+        const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        u64 next = next_second.load(std::memory_order_relaxed);
+        return now >= next &&
+               next_second.compare_exchange_strong(next, now + 60, std::memory_order_relaxed);
+    }
+};
 } // namespace
 
 bool Rasterizer::DrawPipeWanted() {
@@ -2546,12 +2565,16 @@ void Rasterizer::CheckImageBinding(const Shader::Info& stage, u32 index,
                          activity.created_events_ago, activity.created_uid, n + 1);
         }
     } else if (churn) {
-        LOG_WARNING(Render_Vulkan,
-                    "Binding check: {} image {} (uid {}) at {:#x}: destroyed {} events ago (uid "
-                    "{}), created {} events ago (uid {})",
-                    stage.hw_stage, index, image.image_uid, image.info.guest_address,
-                    activity.destroyed_events_ago, activity.destroyed_uid,
-                    activity.created_events_ago, activity.created_uid);
+        static RepeatLimiter churn_warnings;
+        if (churn_warnings.ShouldLog()) {
+            LOG_WARNING(Render_Vulkan,
+                        "Binding check: {} image {} (uid {}) at {:#x}: destroyed {} events ago "
+                        "(uid {}), created {} events ago (uid {}); {} such bindings so far",
+                        stage.hw_stage, index, image.image_uid, image.info.guest_address,
+                        activity.destroyed_events_ago, activity.destroyed_uid,
+                        activity.created_events_ago, activity.created_uid,
+                        churn_warnings.count.load(std::memory_order_relaxed));
+        }
     } else if (LogBindings(stage)) {
         LOG_INFO(Render_Vulkan,
                  "Binding check: {} image {} ok: handle {:#x}, {} bytes at {:#x}, mip {}+{} of {}, "

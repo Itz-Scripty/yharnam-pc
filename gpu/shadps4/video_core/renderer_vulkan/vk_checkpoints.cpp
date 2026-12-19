@@ -339,13 +339,15 @@ void FlushCheckpoints() {
     }
 }
 
-/// Starts the background flush once (BB_GPU_CHECKPOINTS_FLUSH=0 turns it off,
-/// BB_GPU_CHECKPOINTS_FLUSH_MS sets the period).
+/// Starts the background flush once: every two seconds in diagnostic mode only (BB_DIAG),
+/// unless BB_GPU_CHECKPOINTS_FLUSH says otherwise. The crash path flushes the ring anyway.
 void StartFlushThread() {
     static std::once_flag once;
     std::call_once(once, [] {
-        const char* off = std::getenv("BB_GPU_CHECKPOINTS_FLUSH");
-        if (off != nullptr && off[0] == '0') {
+        const char* value = std::getenv("BB_GPU_CHECKPOINTS_FLUSH");
+        const bool enabled = value != nullptr && value[0] != '\0' ? value[0] != '0'
+                                                                  : VideoCore::DiagnosticMode();
+        if (!enabled) {
             return;
         }
         const char* ms = std::getenv("BB_GPU_CHECKPOINTS_FLUSH_MS");
@@ -366,6 +368,14 @@ void GpuCheckpointsAvailable(bool is_available) {    available.store(is_availabl
 }
 
 void GpuCheckpointsInit(const Instance& instance) {
+    // One line at start saying which logging mode runs (BB_DIAG).
+    static const bool announced = [] {
+        std::printf("bbport: %s diagnostics\n",
+                    VideoCore::DiagnosticMode() ? "diagnostic (BB_DIAG=1)" : "shipping");
+        std::fflush(stdout);
+        return true;
+    }();
+    (void)announced;
     if (!GpuCheckpointsEnabled()) {
         return;
     }

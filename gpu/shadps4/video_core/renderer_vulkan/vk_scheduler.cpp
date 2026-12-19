@@ -335,10 +335,20 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             // bbport: a command may read RecordData() storage of an earlier chunk (a Push that
             // did not fit moves the command to the next chunk): an executed chunk is kept for a
             // few more executions before it can be reused, so those spans stay valid.
-            retired_chunks.push_back(std::move(chunk));
-            if (retired_chunks.size() > 8) {
-                free_chunks.push_back(std::move(retired_chunks.front()));
-                retired_chunks.pop_front();
+            // BB_CHUNK_RETIREMENT=0 reverts it for an A/B soak only; the shipping build keeps
+            // it on, and the reverted build is never shipped.
+            static const bool chunk_retirement = [] {
+                const char* value = std::getenv("BB_CHUNK_RETIREMENT");
+                return value == nullptr || value[0] != '0';
+            }();
+            if (chunk_retirement) {
+                retired_chunks.push_back(std::move(chunk));
+                if (retired_chunks.size() > 8) {
+                    free_chunks.push_back(std::move(retired_chunks.front()));
+                    retired_chunks.pop_front();
+                }
+            } else {
+                free_chunks.push_back(std::move(chunk));
             }
             recorder_busy = false;
             if (recorder_queue.empty()) {

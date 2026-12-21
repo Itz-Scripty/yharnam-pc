@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <ranges>
 #include <string>
@@ -355,16 +356,61 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             return !env || env[0] != '0';
         }(),
     };
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+    // bbport: the driver pipeline cache is kept between launches: without it every start
+    // relinks all preloaded pipelines from SPIR-V again.
+    const std::filesystem::path driver_cache_path =
+        Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "driver_pipeline_cache.bin";
+    std::vector<u8> driver_cache_data;
+    if (std::filesystem::exists(driver_cache_path)) {
+        Common::FS::IOFile file{driver_cache_path, Common::FS::FileAccessMode::Read};
+        driver_cache_data.resize(file.GetSize());
+        std::span<u8> data_span{driver_cache_data};
+        file.Read(data_span);
+    }
+    const vk::PipelineCacheCreateInfo driver_cache_info{
+        .initialDataSize = driver_cache_data.size(),
+        .pInitialData = driver_cache_data.data(),
+    };
+    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(driver_cache_info);
+    if (cache_result != vk::Result::eSuccess && !driver_cache_data.empty()) {
+        // A cache from another driver version can be rejected: start from an empty one.
+        auto [retry_result, retry_cache] = instance.GetDevice().createPipelineCacheUnique({});
+        cache_result = retry_result;
+        cache = std::move(retry_cache);
+    }
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-               vk::to_string(cache_result));
-    pipeline_cache = std::move(cache);
+               vk::to_string(cache_result));    pipeline_cache = std::move(cache);
     // Preloaded pipelines use the same driver cache as runtime pipelines. bbport: the rasterizer
     // calls WarmUp() once object motion has fixed its buffer addresses (motion shader variants
     // embed them, so the shader pre-build translates those for this session).
 }
 
 PipelineCache::~PipelineCache() = default;
+
+void PipelineCache::SaveDriverCache() {
+    if (!pipeline_cache) {
+        return;
+    }
+    auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    if (result != vk::Result::eSuccess) {
+        return;
+    }
+    const std::filesystem::path path =
+        Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "driver_pipeline_cache.bin";
+    Common::FS::IOFile file{path, Common::FS::FileAccessMode::Create};
+    file.Write(std::span<const u8>{data});
+}
+
+void PipelineCache::MaybeSaveDriverCache() {
+    // Every compile updates the driver cache; writing it on every one would cost more than
+    // it saves. Once a minute keeps a crash from losing more than a minute of it.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_driver_save < std::chrono::seconds(60)) {
+        return;
+    }
+    last_driver_save = now;
+    SaveDriverCache();
+}
 
 // bbport: shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
 std::atomic<u64> g_bb_compile_ns;
@@ -489,6 +535,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
+        MaybeSaveDriverCache();
 
         if (EmulatorSettings.IsShaderCollect()) {
             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
@@ -527,6 +574,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         }
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
+        MaybeSaveDriverCache();
 
         if (EmulatorSettings.IsShaderCollect()) {
             auto& m = sel.modules[0];

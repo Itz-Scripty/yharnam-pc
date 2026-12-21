@@ -123,6 +123,12 @@ public:
     void WarmUp();
     void Sync();
 
+    /// bbport: the driver's pipeline cache, kept between launches (without it every start
+    /// relinks all preloaded pipelines from SPIR-V). Saved on a timer while compiling and
+    /// after warm-up, so even a crash keeps what was compiled.
+    void SaveDriverCache();
+    void MaybeSaveDriverCache();
+
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
     bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
@@ -185,6 +191,8 @@ private:
     AmdGpu::Liverpool* liverpool;
     DescriptorHeap desc_heap;
     vk::UniquePipelineCache pipeline_cache;
+    /// bbport: when the driver cache was last written (SaveDriverCache).
+    std::chrono::steady_clock::time_point last_driver_save{};
     vk::UniquePipelineLayout pipeline_layout;
     Shader::Profile profile{};
     Shader::Pools pools;

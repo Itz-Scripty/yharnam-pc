@@ -19,6 +19,7 @@
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 
 namespace AmdGpu {
 struct Liverpool;
@@ -168,6 +169,22 @@ private:
     ChunkBacking AllocateArenaChunk(vk::MemoryAllocateInfo alloc_info);
 
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
+
+    /// A download recorded and waiting for one GPU wait. The collector batches them: a wait
+    /// per released chunk was up to 128 serial submit/wait round trips.
+    struct PendingDownload {
+        const Buffer* arena;
+        VAddr arena_base;
+        VAddr device_addr;
+        u64 size;
+        Vulkan::StagingBufferRef download;
+        boost::container::small_vector<vk::BufferCopy, 4> copies;
+    };
+    std::vector<PendingDownload> pending_downloads;
+    /// Records the copy of a GPU-modified range (and its write-back), no wait yet.
+    void QueueDownload(const Buffer* arena, VAddr device_addr, u64 size);
+    /// One GPU wait, then every queued write-back.
+    void FinishDownloads();
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);

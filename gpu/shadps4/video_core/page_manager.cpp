@@ -458,8 +458,12 @@ struct SignalImpl : public PageManager::Impl {
         RENDERER_TRACE;
         auto* memory = Core::Memory::Instance();
         auto& impl = memory->GetAddressSpace();
-        ASSERT_MSG(perms != Core::MemoryPermission::Write,
-                   "Attempted to protect region as write-only which is not a valid permission");
+        // A read watcher with no write watcher asks for write-only, which x86 cannot express
+        // (a write needs read). As the userfaultfd path does, deny everything instead: a
+        // write then faults and OnWriteFault handles it, a read is a readback.
+        if (perms == Core::MemoryPermission::Write) {
+            perms = Core::MemoryPermission::None;
+        }
         impl.Protect(address, size, perms);
     }
 

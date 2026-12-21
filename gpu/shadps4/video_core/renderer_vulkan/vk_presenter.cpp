@@ -6,6 +6,7 @@
 #include "common/io_file.h"
 #include "common/path_util.h"
 #include "common/singleton.h"
+#include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
@@ -805,8 +806,12 @@ void NoteFrameTime() {
     sum_ms += ms;
     worst_ms = std::max(worst_ms, ms);
     if (now - window >= std::chrono::seconds(10)) {
-        LOG_INFO(Render_Vulkan, "Frame times: avg {:.2f} ms, worst {:.2f} ms over {} frames",
-                 sum_ms / static_cast<double>(frames), worst_ms, frames);
+        // printf, not LOG_INFO: the console sink shows warnings and above only, and this line
+        // is a measurement.
+        std::printf("Frame times: avg %.2f ms, worst %.2f ms over %llu frames\n",
+                    sum_ms / static_cast<double>(frames), worst_ms,
+                    static_cast<unsigned long long>(frames));
+        std::fflush(stdout);
         window = now;
         frames = 0;
         sum_ms = 0.0;
@@ -873,14 +878,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     }
     const auto wait_until = [](std::chrono::steady_clock::time_point at) {
         // The system sleep is coarse: sleep most of the way, then spin.
-        constexpr auto spin = std::chrono::microseconds(1500);
-        const auto now = std::chrono::steady_clock::now();
-        if (at - now > spin) {
-            std::this_thread::sleep_for(at - now - spin);
-        }
-        while (std::chrono::steady_clock::now() < at) {
-            std::this_thread::yield();
-        }
+        // Was a sleep plus a 1.5 ms yield spin; PreciseSleepUntil does the same with the
+        // high-resolution timer and a 0.5 ms spin.
+        Common::PreciseSleepUntil(at);
     };
     u32 shown = 0;
     for (; shown < generated; ++shown) {
@@ -1104,18 +1104,27 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last) {
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                {}, {}, pre_barriers);
-        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
-        cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
-        const vk::MemoryBarrier clear_done{
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
-                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+        const vk::ImageBlit fit =
+            MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
+        // The clear only matters for the bars the fitted image leaves: skip it (and its
+        // barrier) when the fitted image covers the whole swapchain, the normal 16:9 case.
+        const bool covers_all = fit.dstOffsets[0].x == 0 && fit.dstOffsets[0].y == 0 &&
+                                fit.dstOffsets[1].x == s32(extent.width) &&
+                                fit.dstOffsets[1].y == s32(extent.height);
+        if (!covers_all) {
+            const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+            cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
+                                   color_range);
+            const vk::MemoryBarrier clear_done{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+        }
         cmdbuf.blitImage(image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
-                         vk::ImageLayout::eTransferDstOptimal,
-                         MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height),
-                         vk::Filter::eLinear);
+                         vk::ImageLayout::eTransferDstOptimal, fit, vk::Filter::eLinear);
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         BbOverlay::NotePresent();
         const bool overlay = BbOverlay::Visible();

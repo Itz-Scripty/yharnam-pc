@@ -167,7 +167,13 @@ void FaultManager::ProcessFaultBuffer() {
         const u32 fault_count = fault_buf[0];
         for (u32 i = 1; i <= fault_count; ++i) {
             fault_ranges.Add(fault_buf[i], sparse_pagesize);
-            LOG_INFO(Render_Vulkan, "Accessed non-GPU cached memory at {:#x}", fault_buf[i]);
+            // Rate-limited: a fault storm printed one line per fault on the submit thread.
+            static std::atomic<u32> logged{0};
+            const u32 n = logged.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 16 || n % 4096 == 0) {
+                LOG_INFO(Render_Vulkan, "Accessed non-GPU cached memory at {:#x} ({} faults)",
+                         fault_buf[i], n);
+            }
         }
         fault_ranges.ForEach([&](VAddr start, VAddr end) {
             ASSERT_MSG((end - start) <= std::numeric_limits<u32>::max(),

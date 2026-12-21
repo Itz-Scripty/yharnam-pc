@@ -1112,7 +1112,10 @@ void TextureCache::UnregisterImage(ImageId image_id) {
             ASSERT_MSG(false, "Unregistering unregistered image in page=0x{:x}", page << PageShift);
             return;
         }
-        image_ids.erase(vector_it);
+        // Swap-pop: the page's list is a set of images, its order means nothing, and erasing
+        // from the middle shifted every entry after it on every eviction.
+        *vector_it = image_ids.back();
+        image_ids.pop_back();
     });
 }
 

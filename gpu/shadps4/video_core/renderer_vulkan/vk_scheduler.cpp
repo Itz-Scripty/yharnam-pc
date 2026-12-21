@@ -242,6 +242,8 @@ void Scheduler::WaitHostCopies() {
         BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         KickRecording(true);
         while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
+            // Helps the copy threads, as the deferred-signal wait above does.
+            BbCopy::WaitAsync();
             std::this_thread::yield();
         }
     }

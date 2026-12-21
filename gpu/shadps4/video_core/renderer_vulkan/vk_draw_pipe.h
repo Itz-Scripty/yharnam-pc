@@ -80,7 +80,7 @@ public:
     void Commit(u32 payload_size) {
         reinterpret_cast<Header*>(ring.get() + head % Capacity)->payload = payload_size;
         head += pending_size;
-        published.store(head, std::memory_order_seq_cst);
+        published.store(head, std::memory_order_release);
         ++packets;
         if (sleeping.load(std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
@@ -200,7 +200,15 @@ private:
             }
             const u64 start = __rdtsc();
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
-            busy_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
+            // Batched: a locked add per packet carried no ordering requirement.
+            static thread_local u64 busy_pending = 0;
+            static thread_local u32 busy_packets = 0;
+            busy_pending += __rdtsc() - start;
+            if (++busy_packets == 1024) {
+                busy_cycles.fetch_add(busy_pending, std::memory_order_relaxed);
+                busy_pending = 0;
+                busy_packets = 0;
+            }
             at += header->size;
             consumed.store(at, std::memory_order_release);
         }

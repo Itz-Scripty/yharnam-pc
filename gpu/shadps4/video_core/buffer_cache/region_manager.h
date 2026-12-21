@@ -147,15 +147,15 @@ public:
         }
 
         RegionBits& bits = GetRegionBits<type>();
-        if constexpr (type == Type::CPU) {
-            CountUses(start_page, end_page);
-        }
         // bbport: nothing modified in the range means nothing to clear or re-protect (CPU bits
         // always match `writeable` after a change); this runs for every buffer binding, so
-        // it is checked before building the range mask.
+        // it is checked before counting uses or building the range mask.
         if (type == Type::CPU && !bits.AnyInRange(start_page, end_page) &&
             !BbToggle::Disabled(BbToggle::PageTrackingEarlyExit)) {
             return;
+        }
+        if constexpr (type == Type::CPU) {
+            CountUses(start_page, end_page);
         }
         RegionBits mask(bits, start_page, end_page);
 

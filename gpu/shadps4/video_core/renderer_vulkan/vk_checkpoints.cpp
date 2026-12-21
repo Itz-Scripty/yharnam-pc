@@ -393,6 +393,27 @@ bool GpuCheckpointsEnabled() {
     return enabled && available.load(std::memory_order_relaxed);
 }
 
+/// The GPU-side marker (vkCmdSetCheckpointNV) is the expensive half: the ring entry alone is
+/// cheap. BB_CHECKPOINT_MARKERS=0 keeps the trail without the markers; default on in
+/// diagnostic mode only.
+bool GpuCheckpointMarkersEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("BB_CHECKPOINT_MARKERS");
+        if (v != nullptr && v[0] != '\0') {
+            return v[0] != '0';
+        }
+        return VideoCore::DiagnosticMode();
+    }();
+    return enabled;
+}
+
+void SetCheckpoint(vk::CommandBuffer cmdbuf, u64 seq) {
+    if (GpuCheckpointMarkersEnabled()) {
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV(
+            cmdbuf, reinterpret_cast<void*>(static_cast<uintptr_t>(seq)));
+    }
+}
+
 /// Publishes an entry: stamps the shared timeline (gpu_events.h, shared with the resource
 /// event log), clears unused payload and stores the sequence.
 void Seal(Entry& e, u64 seq) {
@@ -416,8 +437,7 @@ void GpuCheckpoint(vk::CommandBuffer cmdbuf, CheckpointKind kind, u32 a, u32 b, 
     e.hash = hash;
     e.extra = 0;
     Seal(e, seq);
-    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV(
-        cmdbuf, reinterpret_cast<void*>(static_cast<uintptr_t>(seq)));
+    SetCheckpoint(cmdbuf, seq);
 }
 
 void GpuCheckpointDispatchIndirect(vk::CommandBuffer cmdbuf, vk::Buffer args, u64 offset,
@@ -450,8 +470,7 @@ void GpuCheckpointDispatchIndirect(vk::CommandBuffer cmdbuf, vk::Buffer args, u6
         .size = 3 * sizeof(u32),
     };
     cmdbuf.copyBuffer(args, args_copies->Handle(), region);
-    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV(
-        cmdbuf, reinterpret_cast<void*>(static_cast<uintptr_t>(seq)));
+    SetCheckpoint(cmdbuf, seq);
 }
 
 void GpuCheckpointSource(vk::CommandBuffer cmdbuf, u32 line, const char* file) {
@@ -467,8 +486,7 @@ void GpuCheckpointSource(vk::CommandBuffer cmdbuf, u32 line, const char* file) {
     e.hash = reinterpret_cast<u64>(file);
     e.extra = 0;
     Seal(e, seq);
-    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV(
-        cmdbuf, reinterpret_cast<void*>(static_cast<uintptr_t>(seq)));
+    SetCheckpoint(cmdbuf, seq);
 }
 
 void GpuCheckpointGuest(vk::CommandBuffer cmdbuf, VAddr address, bool dispatch, u32 aux) {
@@ -485,8 +503,7 @@ void GpuCheckpointGuest(vk::CommandBuffer cmdbuf, VAddr address, bool dispatch, 
     e.hash = address;
     e.extra = aux;
     Seal(e, seq);
-    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV(
-        cmdbuf, reinterpret_cast<void*>(static_cast<uintptr_t>(seq)));
+    SetCheckpoint(cmdbuf, seq);
 }
 
 void GpuCheckpointVertex(vk::CommandBuffer cmdbuf, VAddr address, u32 stride, u32 first_vertex,
@@ -505,8 +522,7 @@ void GpuCheckpointVertex(vk::CommandBuffer cmdbuf, VAddr address, u32 stride, u3
     e.hash = address;
     e.extra = size;
     Seal(e, seq);
-    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV(
-        cmdbuf, reinterpret_cast<void*>(static_cast<uintptr_t>(seq)));
+    SetCheckpoint(cmdbuf, seq);
 }
 
 void GpuCheckpointSnapshot(u32 index, u64 handle, u64 parent, u64 aux1, u64 aux2,

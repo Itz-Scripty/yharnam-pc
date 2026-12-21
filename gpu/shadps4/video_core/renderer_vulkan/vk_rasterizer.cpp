@@ -188,10 +188,16 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
                                                   LastTarget& last, auto&& make_desc,
                                                   const Parts&... parts) {
     static_assert((sizeof(Parts) + ...) <= 256, "target memo key too large");
-    std::array<u8, 256> key{};
+    std::array<u8, 256> key; // only the first key_size bytes are read
     u32 key_size = 0;
+    u64 hash = 0xCBF29CE484222325ull;
     const auto append = [&](const auto& part) {
         std::memcpy(key.data() + key_size, &part, sizeof(part));
+        // Hashed while appended: no 256-byte zeroing and no second pass over the key.
+        const auto* bytes = reinterpret_cast<const u8*>(&part);
+        for (u32 i = 0; i < sizeof(part); ++i) {
+            hash = (hash ^ bytes[i]) * 0x100000001B3ull;
+        }
         key_size += sizeof(part);
     };
     (append(parts), ...);
@@ -208,13 +214,6 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
         last.generation = generation;
         last.image_id = image_id;
     };
-    u64 hash = 0xCBF29CE484222325ull;
-    for (u32 i = 0; i < key_size; i += 8) {
-        u64 word;
-        std::memcpy(&word, key.data() + i, 8);
-        hash = (hash ^ word) * 0x100000001B3ull;
-        hash ^= hash >> 29;
-    }
     auto& memo = target_memo[hash % target_memo.size()];
     if (memo.generation == generation && memo.key_size == key_size &&
         std::memcmp(memo.key.data(), key.data(), key_size) == 0 && memo_enabled) {
@@ -647,20 +646,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     std::array<u16, AmdGpu::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
-#ifdef __GLIBCXX__
-    for (size_t block = dirty.blocks._Find_first(); block < dirty.blocks.size();
-         block = dirty.blocks._Find_next(block)) {
-        blocks[num_blocks++] = static_cast<u16>(block);
-    }
-#else
-    if (dirty.blocks.any()) {
-        for (size_t block = 0; block < dirty.blocks.size(); ++block) {
-            if (dirty.blocks.test(block)) {
-                blocks[num_blocks++] = static_cast<u16>(block);
-            }
-        }
-    }
-#endif
+    dirty.ForEachSet([&](u32 block) { blocks[num_blocks++] = static_cast<u16>(block); });
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
     // Constants: copied here into the ring, the recording thread only binds them.
@@ -1030,7 +1016,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         PostDraw(nullptr, nullptr, false, 0);
         return;
     }
-    if (!pipelined || !FilterDrawPasses()) {
+    const bool filter_passes = FilterDrawPasses();
+    if (!pipelined || !filter_passes) {
         DrainDrawPipe(DrawPipe::ReasonDraw);
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
@@ -1048,7 +1035,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
-    if (pipelined && FilterDrawPasses()) {
+    if (pipelined && filter_passes) {
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
         return;
     }
@@ -1925,13 +1912,24 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, const Prepa
 // hung the GPU (the marker before it completed, the one after never ran), so every descriptor
 // is kept inside what the device reports, and the changes are said.
 static bool VertexFormatSupported(vk::PhysicalDevice device, vk::Format format) {
-    static std::mutex mutex;
-    static std::unordered_map<u32, bool> known;
-    std::scoped_lock lock{mutex};
-    const auto [it, inserted] = known.try_emplace(
-        u32(format), !!(device.getFormatProperties(format).bufferFeatures &
-                        vk::FormatFeatureFlagBits::eVertexBuffer));
-    return it->second;
+    // bbport: lock-free memo, one fixed slot per format - the answer never changes, so a race
+    // only computes it twice. The mutex plus map lookup was taken per attribute per draw.
+    struct Slot {
+        std::atomic<u32> format{~0u};
+        std::atomic<u32> supported{0};
+    };
+    static std::array<Slot, 512> slots;
+    Slot& slot = slots[u32(format) % slots.size()];
+    if (slot.format.load(std::memory_order_acquire) != u32(format)) {
+        const u32 ok = !!(device.getFormatProperties(format).bufferFeatures &
+                          vk::FormatFeatureFlagBits::eVertexBuffer)
+                          ? 1u
+                          : 0u;
+        slot.supported.store(ok, std::memory_order_relaxed);
+        slot.format.store(u32(format), std::memory_order_release);
+        return ok != 0;
+    }
+    return slot.supported.load(std::memory_order_relaxed) != 0;
 }
 
 static void SanitizeVertexInputs(VertexInputs<vk::VertexInputBindingDescription2EXT>& bindings,
@@ -4094,11 +4092,11 @@ void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) cons
 }
 
 void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) {
-    DrainDrawPipe();
     if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    DrainDrawPipe();
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
         .pLabelName = str.data(),
@@ -4106,21 +4104,21 @@ void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) 
 }
 
 void Rasterizer::ScopeMarkerEnd(bool from_guest) {
-    DrainDrawPipe();
     if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    DrainDrawPipe();
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.endDebugUtilsLabelEXT();
 }
 
 void Rasterizer::ScopedMarkerInsert(const std::string_view& str, bool from_guest) {
-    DrainDrawPipe();
     if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    DrainDrawPipe();
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.insertDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
         .pLabelName = str.data(),
@@ -4129,11 +4127,11 @@ void Rasterizer::ScopedMarkerInsert(const std::string_view& str, bool from_guest
 
 void Rasterizer::ScopedMarkerInsertColor(const std::string_view& str, const u32 color,
                                          bool from_guest) {
-    DrainDrawPipe();
     if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    DrainDrawPipe();
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.insertDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
         .pLabelName = str.data(),

@@ -212,14 +212,24 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
 }
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
-    boost::container::small_vector<vk::BufferCopy, 1> copies;
+    QueueDownload(arena, device_addr, size);
+    FinishDownloads();
+}
+
+void BufferCache::QueueDownload(const Buffer* arena, VAddr device_addr, u64 size) {
+    PendingDownload pending{
+        .arena = arena,
+        .arena_base = arena->cpu_addr,
+        .device_addr = device_addr,
+        .size = size,
+    };
     u64 total_size_bytes = 0;
-    const VAddr arena_base = arena->cpu_addr;
+    const VAddr arena_base = pending.arena_base;
     memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 address, u64 size) {
         const auto add_download = [&](VAddr start, VAddr end) {
             const u64 new_offset = start - arena_base;
             const u64 new_size = end - start;
-            copies.push_back(vk::BufferCopy{
+            pending.copies.push_back(vk::BufferCopy{
                 .srcOffset = new_offset,
                 .dstOffset = total_size_bytes,
                 .size = new_size,
@@ -232,14 +242,21 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         gpu_modified_ranges.ForEachInRange(address, size, add_download);
         gpu_modified_ranges.Subtract(address, size);
     });
-    if (total_size_bytes == 0) {
+    if (pending.copies.empty()) {
         return;
     }
-    const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
-    for (auto& copy : copies) {
-        copy.dstOffset += download.offset;
+    pending.download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
+    for (auto& copy : pending.copies) {
+        copy.dstOffset += pending.download.offset;
     }
-    runtime.CopyBuffer(arena, download.buffer, copies);
+    runtime.CopyBuffer(pending.arena, pending.download.buffer, pending.copies);
+    pending_downloads.push_back(std::move(pending));
+}
+
+void BufferCache::FinishDownloads() {
+    if (pending_downloads.empty()) {
+        return;
+    }
     const auto wait_start = std::chrono::steady_clock::now();
     scheduler.Finish();
     const double wait_ms = std::chrono::duration<double, std::milli>(
@@ -247,17 +264,22 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                                .count();
     if (wait_ms >= 50.0) {
         LOG_INFO(Render_Vulkan,
-                 "Write fence: the guest read waited {:.1f} ms for the GPU at {:#x} ({} KiB)",
-                 wait_ms, device_addr, total_size_bytes / 1024);
+                 "Write fence: the guest read waited {:.1f} ms for the GPU at {:#x} ({} KiB, {} "
+                 "downloads)",
+                 wait_ms, pending_downloads.front().device_addr,
+                 pending_downloads.front().size / 1024, pending_downloads.size());
     }
-
-    download.buffer->Invalidate(download.offset, download.size);
-    for (const auto& copy : copies) {
-        auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
-        memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
-                                copy.size);
+    for (PendingDownload& pending : pending_downloads) {
+        pending.download.buffer->Invalidate(pending.download.offset, pending.download.size);
+        for (const auto& copy : pending.copies) {
+            auto* dst_addr = std::bit_cast<u8*>(pending.arena_base + copy.srcOffset);
+            memory->TryWriteBacking(dst_addr,
+                                    pending.download.mapped + (copy.dstOffset - pending.download.offset),
+                                    copy.size);
+        }
+        memory_tracker->UnmarkRegionAsGpuModified(pending.device_addr, pending.size);
     }
-    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
+    pending_downloads.clear();
 }
 
 namespace {
@@ -967,9 +989,11 @@ void BufferCache::RunGarbageCollector(u64 used_memory, u64 pressure_memory, u64 
     for (const auto& [last_use, chunk] : idle) {
         const VAddr address = chunk << chunk_shift;
         if (memory_tracker->IsRegionGpuModified(address, chunk_size)) {
-            DownloadMemory(ArenasCovering(address >> arena_page_bits).front(), address, chunk_size);
+            QueueDownload(ArenasCovering(address >> arena_page_bits).front(), address, chunk_size);
         }
     }
+    // One GPU wait for all of them: a wait per chunk was up to 128 serial round trips.
+    FinishDownloads();
     const auto device = instance.GetDevice();
     for (const auto& [last_use, chunk] : idle) {
         const VAddr address = chunk << chunk_shift;

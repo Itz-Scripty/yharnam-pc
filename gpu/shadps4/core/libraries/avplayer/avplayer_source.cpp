@@ -869,6 +869,11 @@ void AvPlayerSource::AudioDecoderThread(std::stop_token stop) {
                 }
                 if (up_frame->format != AV_SAMPLE_FMT_S16) {
                     const auto pcm16_frame = ConvertAudioFrame(*up_frame);
+                    if (pcm16_frame == nullptr) {
+                        // As the video path does: the conversion can fail.
+                        m_state.OnError();
+                        return;
+                    }
                     m_audio_frames.Push(PrepareAudioFrame(std::move(buffer.value()), *pcm16_frame));
                 } else {
                     m_audio_frames.Push(PrepareAudioFrame(std::move(buffer.value()), *up_frame));

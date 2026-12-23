@@ -74,7 +74,11 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
     }
 
     FetchShaderData data{};
-    GcnCodeSlice code_slice(code, code + std::numeric_limits<u32>::max());
+    // bbport: no length comes with the guest pointer; fetch shaders are tiny (a few dozen
+    // instructions), so a generous cap bounds the slice - with u32 max a stale shader could
+    // be read up to 4 GiB past its buffer (audit).
+    constexpr u32 MaxFetchShaderDwords = 4096;
+    GcnCodeSlice code_slice(code, code + MaxFetchShaderDwords);
     GcnDecodeContext decoder;
 
     struct VsharpLoad {

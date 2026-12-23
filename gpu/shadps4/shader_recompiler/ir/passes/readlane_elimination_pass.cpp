@@ -95,6 +95,11 @@ static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
     if (inst->GetOpcode() == IR::Opcode::UndefU32) {
         return IR::Value{inst};
     }
+    if (inst->GetOpcode() == IR::Opcode::ReadLane) {
+        // A readlane in the middle of the chain: it is the value there, nothing to resolve
+        // further (the check above admits it; this used to abort).
+        return IR::Value{inst};
+    }
     UNREACHABLE();
 }
 

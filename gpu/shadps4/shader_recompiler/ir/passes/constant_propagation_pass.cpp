@@ -534,7 +534,8 @@ void ConstantPropagation(IR::Block& block, IR::Inst& inst) {
                 UNREACHABLE_MSG("Undefined result in {}({}, {}, {})", IR::Opcode::BitFieldUExtract,
                                 base, shift, count);
             }
-            return (base >> shift) & ((1U << count) - 1);
+            // count == 32 is allowed by the check above, and 1U << 32 is undefined.
+            return (base >> shift) & (count == 32 ? ~0u : (1U << count) - 1);
         });
         return;
     case IR::Opcode::BitFieldSExtract:

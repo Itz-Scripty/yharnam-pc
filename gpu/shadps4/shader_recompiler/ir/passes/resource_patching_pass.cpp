@@ -836,7 +836,9 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
 
     auto converted = ApplyReadNumberConversionVec4(ir, texel, image.GetNumberConversion());
     if (sampler.force_degamma && image.GetNumberFmt() != AmdGpu::NumberFormat::Srgb) {
-        converted = ApplyForceDegamma(ir, texel);
+        // bbport: the degamma applies to the converted value; using `texel` discarded the
+        // number conversion computed above.
+        converted = ApplyForceDegamma(ir, converted);
     }
     inst.ReplaceUsesWith(converted);
 }

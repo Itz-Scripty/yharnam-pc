@@ -30,6 +30,7 @@ enum class CheckpointKind : u32 {
     SnapshotImage = 13,
     SnapshotBuffer = 14,
     Sanity = 15,
+    Harness = 16,
 };
 
 /// Called once the device's extensions are known.
@@ -83,6 +84,10 @@ void GpuCheckpointsFlushToDisk();
 /// The sanity checks' entry: the draw ordinal (the same numbers as the guest draw lines), the
 /// field that failed, its value and the shader hash. Ring only, no GPU marker.
 void GpuCheckpointSanity(u32 field, u32 value, u64 shader_hash);
+
+/// The shader harness' batch marker (BB_SHADER_HARNESS): names the batch and its extra
+/// dispatch count before it runs, so a hang or device lost is attributed to a batch.
+void GpuCheckpointHarness(vk::CommandBuffer cmdbuf, u32 batch, u32 dispatches);
 
 /// Prints the GPU's last checkpoints and the recent recorded ones. Called on a lost device.
 void GpuCheckpointsReport(const Instance& instance);

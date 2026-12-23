@@ -229,8 +229,77 @@ private:
         } else {
             writeable = cpu;
         }
-        tracker->UpdatePageWatchersForRegion<track, is_read>(cpu_addr, mask);
+        // BB_DEFER_PROTECT=1: apply after the lock (the RegionManager-level deferral is off
+        // by default: it moved the watcher count bookkeeping itself outside the lock, and an
+        // untrack from another thread could run before the deferred track - "Not enough
+        // watchers". The page-level deferral below keeps the counts under the page lock.)
+        static const bool defer = [] {
+            const char* value = std::getenv("BB_DEFER_PROTECT");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (!defer) {
+            tracker->UpdatePageWatchersForRegion<track, is_read>(cpu_addr, mask);
+            return;
+        }
+        // Applied by the caller after it releases `lock` (ApplyPendingProtections): the
+        // watcher update takes the page lock and calls VirtualProtect, a kernel call that must
+        // not run inside this spinlock while other threads spin on it.
+        AddPendingProtection(std::move(mask), track, is_read);
     }
+
+public:
+    /// A page-protection change recorded under the lock, applied after it is released.
+    struct PendingProtection {
+        RegionBits mask;
+        bool track;
+        bool is_read;
+    };
+
+    /// Applies what earlier locked sections recorded. Call it after releasing `lock`: the
+    /// entries are claimed under it first, so one appended meanwhile is never dropped
+    /// (audit finding: consuming them unlocked lost an entry).
+    void ApplyPendingProtections() {
+        std::array<PendingProtection, 8> claimed{};
+        u32 count = 0;
+        {
+            std::scoped_lock lock{this->lock};
+            count = num_pending;
+            for (u32 i = 0; i < count; ++i) {
+                claimed[i] = std::move(pending_protections[i]);
+            }
+            num_pending = 0;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            const PendingProtection& pending = claimed[i];
+            RegionBits mask = pending.mask; // the watcher update consumes the mask
+            if (pending.is_read) {
+                if (pending.track) {
+                    tracker->UpdatePageWatchersForRegion<true, true>(cpu_addr, mask);
+                } else {
+                    tracker->UpdatePageWatchersForRegion<false, true>(cpu_addr, mask);
+                }
+            } else {
+                if (pending.track) {
+                    tracker->UpdatePageWatchersForRegion<true, false>(cpu_addr, mask);
+                } else {
+                    tracker->UpdatePageWatchersForRegion<false, false>(cpu_addr, mask);
+                }
+            }
+        }
+    }
+
+private:
+    void AddPendingProtection(RegionBits mask, bool track, bool is_read) {
+        if (num_pending == pending_protections.size()) {
+            // Cannot happen today (one or two per locked section): never grow under the lock.
+            LOG_ERROR(Render, "Region protection backlog full: an update is dropped");
+            num_pending = 0;
+        }
+        pending_protections[num_pending++] = PendingProtection{std::move(mask), track, is_read};
+    }
+
+    std::array<PendingProtection, 8> pending_protections{};
+    u32 num_pending = 0;
 
     // bbport: pages the guest writes again and again (per-frame constants, skinning output)
     // cost a protection fault in the writing thread plus an mprotect with TLB shootdowns on

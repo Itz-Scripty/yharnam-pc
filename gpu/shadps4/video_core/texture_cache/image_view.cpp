@@ -141,6 +141,15 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
     // end (device lost, "ReadInvalid" just past a 2560x1440 D32S8 depth buffer after the Research
     // Hall elevator, RTX 5090). Such a view reads the depth (or stencil) instead.
     // BB_DEPTH_VIEW_FIX=0: as before.
+    // bbport: a T# can name an aspect the image does not have (a stencil-compatible colour
+    // format over a depth-only image): the view would be created with a stencil aspect on a
+    // depth image, which Vulkan forbids. View the image's own aspects instead.
+    if (aspect & (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil)) {
+        aspect &= image.aspect_mask;
+        if (!aspect) {
+            aspect = image.aspect_mask;
+        }
+    }
     if (aspect == image.aspect_mask &&
         (aspect & (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil)) &&
         !IsDepthStencilFormat(format)) {

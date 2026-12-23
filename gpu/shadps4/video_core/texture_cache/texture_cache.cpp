@@ -612,6 +612,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
 
+    // Protection changes (kernel calls) made while resolving are queued and applied after
+    // the lock is released; the watcher counts still happen under the page locks
+    // (PageManager::BeginDeferredProtection).
+    tracker.BeginDeferredProtection();
+    const ImageId resolved = [&]() -> ImageId {
     std::scoped_lock lock{mutex};
     TextureLockGuard guard;
 
@@ -748,6 +753,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .view_slice = view_slice,
     };
     return image_id;
+    }();
+    tracker.EndDeferredProtection();
+    return resolved;
 }
 
 ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid) {

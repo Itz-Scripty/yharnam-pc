@@ -29,6 +29,7 @@
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_threads.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/vk_shader_harness.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/texture_cache/image_view.h"
@@ -1547,6 +1548,20 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
     const u64 checkpoint_hash = cs.pgm_hash;
     const VAddr cs_address = cs_program.address;
+    // Harness data is copied now, not read in the deferred closure (bound_buffers is reused
+    // by the next draw). Empty unless BB_SHADER_HARNESS names this shader.
+    ShaderHarness* const harness = ShaderHarness::Get();
+    const bool harness_this = harness != nullptr && harness->Targets(checkpoint_hash);
+    std::vector<HarnessBufferBinding> harness_buffers;
+    std::vector<u32> harness_user_data;
+    if (harness_this) {
+        harness_buffers.reserve(bound_buffers.size());
+        for (const BoundBuffer& bound : bound_buffers) {
+            harness_buffers.push_back({bound.buffer->Handle(), bound.offset, bound.size});
+        }
+        const auto user_data = cs.FlatUserData();
+        harness_user_data.assign(user_data.begin(), user_data.end());
+    }
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
     }
@@ -1556,6 +1571,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
         GpuCheckpoint(cmdbuf, CheckpointKind::Done, dim_x, dim_y, dim_z, checkpoint_hash);
+        // The harness, when BB_SHADER_HARNESS names this shader: extra batches, each with a
+        // checkpoint, so a hang is attributed to one.
+        if (harness_this) {
+            harness->RecordBatches(instance, scheduler, cmdbuf, dim_x, dim_y, dim_z,
+                                   harness_buffers, harness_user_data);
+        }
     });
     DebugState.IncDispatch();
 
@@ -1613,12 +1634,28 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
 
     const vk::Pipeline handle = pipeline->Handle();
     const u64 checkpoint_hash = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
+    ShaderHarness* const harness = ShaderHarness::Get();
+    const bool harness_this = harness != nullptr && harness->Targets(checkpoint_hash);
+    std::vector<HarnessBufferBinding> harness_buffers;
+    std::vector<u32> harness_user_data;
+    if (harness_this) {
+        harness_buffers.reserve(bound_buffers.size());
+        for (const BoundBuffer& bound : bound_buffers) {
+            harness_buffers.push_back({bound.buffer->Handle(), bound.offset, bound.size});
+        }
+        const auto user_data = pipeline->GetStage(Shader::SwStage::Compute).FlatUserData();
+        harness_user_data.assign(user_data.begin(), user_data.end());
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         GpuCheckpointGuest(cmdbuf, address, true);
         GpuCheckpointDispatchIndirect(cmdbuf, args, args_offset, checkpoint_hash);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatchIndirect(args, args_offset);
         GpuCheckpoint(cmdbuf, CheckpointKind::Done, 0, 0, 0, checkpoint_hash);
+        if (harness_this) {
+            harness->RecordIndirectBatches(instance, scheduler, cmdbuf, args, args_offset,
+                                           harness_buffers, harness_user_data);
+        }
     });
     DebugState.IncDispatch();
 

@@ -7,6 +7,7 @@
 #include "video_core/host_shaders/fsr_rcas_comp.h"
 #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #define A_CPU
@@ -26,9 +27,11 @@ struct FSRConstants {
 
 namespace Vulkan::HostPasses {
 
-void FsrPass::Create(vk::Device device, VmaAllocator allocator, u32 num_images) {
+void FsrPass::Create(vk::Device device, VmaAllocator allocator, u32 num_images,
+                     Scheduler& scheduler) {
     this->device = device;
     this->num_images = num_images;
+    this->scheduler = &scheduler;
 
     sampler = Check<"create upscaling sampler">(device.createSamplerUnique(vk::SamplerCreateInfo{
         .magFilter = vk::Filter::eLinear,
@@ -402,6 +405,11 @@ void FsrPass::CreateImages(Img& img) const {
 
     // Destroy previous resources before re-creating at new size.
     // Views first, then images (views reference the images).
+    // bbport: the images of the previous size may still be read by submitted frames:
+    // wait before destroying them (the command buffer stays open).
+    if (scheduler) {
+        scheduler->WaitSubmitted();
+    }
     img.intermediary_image_view.reset();
     img.output_image_view.reset();
     img.intermediary_image.Destroy();

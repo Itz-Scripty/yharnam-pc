@@ -129,13 +129,24 @@ void RegisterShaderMeta(const Shader::Info& info,
                                        fmt::format("{:#018x}", perm_hash), ar.TakeOff());
 }
 
-void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
+// bbport: the binding start is part of the name. The SPIR-V bakes its descriptor
+// numbers in, and the same program is cached once per permutation index: without the
+// start in the name, a binary written when the packing order was different was loaded
+// for another start (nine variants of one vertex shader baked their buffer at 3, 5, 9,
+// 10..14 - only one matches any given layout).
+std::string ShaderBinaryName(u64 pgm_hash, size_t perm_idx,
+                             const Shader::Backend::Bindings& start) {
+    return fmt::format("{:#018x}_{}_{}_{}", pgm_hash, perm_idx, start.unified, start.buffer);
+}
+
+void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx,
+                          const Shader::Backend::Bindings& start) {
     if (!Storage::DataBase::Instance().IsOpened()) {
         return;
     }
 
     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderBinary,
-                                       fmt::format("{:#018x}_{}", pgm_hash, perm_idx),
+                                       ShaderBinaryName(pgm_hash, perm_idx, start),
                                        std::move(spv));
 }
 
@@ -402,7 +413,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     // opening and allocating its SPIR-V binary again for every repeated stage.
     const auto compile = [&] {
         std::vector<u32> spv;
-        const auto spv_name = fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx);
+        const auto spv_name = ShaderBinaryName(program->info.pgm_hash, perm_idx, spec.start);
         if (spirv_current &&
             (!Prebuild::Available() ||
              Storage::DataBase::Instance().Has(Storage::BlobType::ShaderBinary, spv_name))) {
@@ -435,7 +446,8 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             const bool session_local = program->info.hw_stage == Shader::HwStage::Vertex &&
                                        spec.runtime_info.hw.vs.motion_vectors;
             if (!session_local) {
-                RegisterShaderBinary(std::vector<u32>(spv), program->info.pgm_hash, perm_idx);
+                RegisterShaderBinary(std::vector<u32>(spv), program->info.pgm_hash, perm_idx,
+                                     spec.start);
             }
             if (!session_local && (!spirv_current || !same_layout)) { // layout, SPIR-V version
                 RegisterShaderMeta(program->info, sel.fetch_shader, spec,

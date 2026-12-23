@@ -441,9 +441,6 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
-    std::scoped_lock lk{submit_mutex};
-    const u64 signal_value = work_semaphore.NextTick();
-
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
     if (profiler_ctx) {
@@ -452,18 +449,26 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 #endif
 
-    if (on_submit) {
-        on_submit(info);
-    }
-
-    EndRendering();
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
         // Until the next submission's first timestamp: mostly the GPU waiting for it.
         profiler->Mark(0x5B317ull, [] { return std::string{"(between submissions: GPU idle)"}; });
     }
+
+    EndRendering();
+    // Waits that don't touch the queue run before the lock: the presenter takes the same
+    // mutex around present, so it no longer stalls behind the recorder drain and the copy
+    // waits (audit: submit_mutex held across blocking work).
     SyncRecording();
     // Guest memory copies into staging read by this submission (copy threads).
     WaitHostCopies();
+
+    std::scoped_lock lk{submit_mutex};
+    const u64 signal_value = work_semaphore.NextTick();
+
+    if (on_submit) {
+        on_submit(info);
+    }
+
     // bbport: the submission's tick, so a hang after it can be told from the last draw recorded.
     GpuCheckpoint(current_cmdbuf, CheckpointKind::Submit, u32(signal_value),
                   u32(signal_value >> 32));
@@ -472,9 +477,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     const vk::Semaphore timeline = work_semaphore.Handle();
     info.AddSignal(timeline, signal_value);
 
-    static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
+    static constexpr std::array<vk::PipelineStageFlags, 4> wait_stage_masks = {
         vk::PipelineStageFlagBits::eAllCommands,
         vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        vk::PipelineStageFlagBits::eAllCommands,
+        vk::PipelineStageFlagBits::eAllCommands,
     };
 
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {
@@ -497,7 +504,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 
     ImGui::Core::TextureManager::Submit();
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-    if (submit_result == vk::Result::eErrorDeviceLost) {
+    if (submit_result != vk::Result::eSuccess) {
+        // Any failure leaves the timeline value unsignaled: every later wait on it would
+        // block forever. DeviceLost reports and exits.
         instance.DeviceLost("submit");
     }
 

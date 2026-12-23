@@ -47,9 +47,13 @@ public:
     void MarkRegionAsCpuModified(VAddr dirty_cpu_addr, u64 query_size) {
         IteratePages<false>(dirty_cpu_addr, query_size,
                             [](RegionManager* manager, u64 offset, size_t size) {
-                                std::scoped_lock lk{manager->lock};
-                                manager->template ChangeRegionState<Type::CPU, true>(
-                                    manager->GetCpuAddr() + offset, size);
+                                {
+                                    std::scoped_lock lk{manager->lock};
+                                    manager->template ChangeRegionState<Type::CPU, true>(
+                                        manager->GetCpuAddr() + offset, size);
+                                }
+                                // Page protection is a kernel call: outside the spinlock.
+                                manager->ApplyPendingProtections();
                             });
     }
 
@@ -57,8 +61,11 @@ public:
     void ExtendWriteFault(VAddr window_addr, u64 size) {
         IteratePages<false>(window_addr, size,
                             [](RegionManager* manager, u64 offset, size_t size) {
-                                std::scoped_lock lk{manager->lock};
-                                manager->ExtendWriteFault(manager->GetCpuAddr() + offset, size);
+                                {
+                                    std::scoped_lock lk{manager->lock};
+                                    manager->ExtendWriteFault(manager->GetCpuAddr() + offset, size);
+                                }
+                                manager->ApplyPendingProtections();
                             });
     }
 
@@ -66,9 +73,12 @@ public:
     void UnmarkRegionAsGpuModified(VAddr dirty_cpu_addr, u64 query_size) noexcept {
         IteratePages<false>(dirty_cpu_addr, query_size,
                             [](RegionManager* manager, u64 offset, size_t size) {
-                                std::scoped_lock lk{manager->lock};
-                                manager->template ChangeRegionState<Type::GPU, false>(
-                                    manager->GetCpuAddr() + offset, size);
+                                {
+                                    std::scoped_lock lk{manager->lock};
+                                    manager->template ChangeRegionState<Type::GPU, false>(
+                                        manager->GetCpuAddr() + offset, size);
+                                }
+                                manager->ApplyPendingProtections();
                             });
     }
 
@@ -90,6 +100,7 @@ public:
                         manager->GetCpuAddr() + offset, size);
                     return false;
                 }();
+                manager->ApplyPendingProtections();
                 if (should_flush) {
                     on_flush();
                 }
@@ -115,6 +126,7 @@ public:
                                    manager->GetCpuAddr() + offset, size, func);
                                if (!is_written) {
                                    manager->lock.unlock();
+                                   manager->ApplyPendingProtections();
                                }
                            });
         on_upload();
@@ -126,6 +138,7 @@ public:
                                 manager->template ChangeRegionState<Type::GPU, true>(
                                     manager->GetCpuAddr() + offset, size);
                                 manager->lock.unlock();
+                                manager->ApplyPendingProtections();
                             });
     }
 
@@ -134,9 +147,12 @@ public:
     void ForEachDownloadRange(VAddr query_cpu_range, u64 query_size, auto&& func) {
         IteratePages<false>(query_cpu_range, query_size,
                             [&func](RegionManager* manager, u64 offset, size_t size) {
-                                std::scoped_lock lk{manager->lock};
-                                manager->template ForEachModifiedRange<Type::GPU, clear>(
-                                    manager->GetCpuAddr() + offset, size, func);
+                                {
+                                    std::scoped_lock lk{manager->lock};
+                                    manager->template ForEachModifiedRange<Type::GPU, clear>(
+                                        manager->GetCpuAddr() + offset, size, func);
+                                }
+                                manager->ApplyPendingProtections();
                             });
     }
 

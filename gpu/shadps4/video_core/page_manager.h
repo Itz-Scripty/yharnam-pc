@@ -42,6 +42,12 @@ public:
     template <bool track>
     void UpdatePageWatchers(VAddr addr, u64 size) const;
 
+    /// Queues protection changes instead of performing them until EndDeferredProtection: a
+    /// caller holding its own lock releases it before the kernel call runs (the page-state
+    /// bookkeeping still happens under the page locks). Thread-local and nestable.
+    void BeginDeferredProtection();
+    void EndDeferredProtection();
+
     /// Updates watches in the pages touching the specified region using a mask.
     template <bool track, bool is_read = false>
     void UpdatePageWatchersForRegion(VAddr base_addr, RegionBits& mask) const;

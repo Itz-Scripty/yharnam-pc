@@ -94,6 +94,8 @@ const char* KindName(u32 kind) {
         return "snapshot buffer";
     case CheckpointKind::Sanity:
         return "sanity";
+    case CheckpointKind::Harness:
+        return "harness";
     }
     return "?";
 }
@@ -199,6 +201,11 @@ void PrintEntry(u64 seq, const char* prefix) {
                     static_cast<unsigned long long>(seq),
                     static_cast<unsigned long long>(e.timeline), e.a, SanityFieldName(e.b), e.c,
                     static_cast<unsigned long long>(e.hash));
+    } else if (e.kind == static_cast<u32>(CheckpointKind::Harness)) {
+        // a is the batch, b how many extra dispatches it runs.
+        std::printf("%s %llu t%llu: harness batch %u (%u extra dispatches)\n", prefix,
+                    static_cast<unsigned long long>(seq),
+                    static_cast<unsigned long long>(e.timeline), e.a, e.b);
     } else {
         std::printf("%s %llu t%llu: %s %u %u %u shader %016llx\n", prefix,
                     static_cast<unsigned long long>(seq),
@@ -280,6 +287,8 @@ void WriteEntry(std::FILE* file, u64 seq) {
     } else if (kind == static_cast<u32>(CheckpointKind::Sanity)) {
         std::fprintf(file, "%llu t%llu sanity SKIP draw #%u: %s = %u (shader %016llx)\n", s, t,
                      a, SanityFieldName(b), c, static_cast<unsigned long long>(hash));
+    } else if (kind == static_cast<u32>(CheckpointKind::Harness)) {
+        std::fprintf(file, "%llu t%llu harness batch %u (%u extra dispatches)\n", s, t, a, b);
     } else {
         std::fprintf(file, "%llu t%llu %s %u %u %u shader %016llx\n", s, t, KindName(kind), a,
                      b, c, static_cast<unsigned long long>(hash));
@@ -560,6 +569,23 @@ void GpuCheckpointSanity(u32 field, u32 value, u64 shader_hash) {
     e.c = value;
     e.hash = shader_hash;
     Seal(e, seq);
+}
+
+void GpuCheckpointHarness(vk::CommandBuffer cmdbuf, u32 batch, u32 dispatches) {
+    if (!GpuCheckpointsEnabled()) {
+        return;
+    }
+    const u64 seq = next_seq.fetch_add(1, std::memory_order_relaxed);
+    Entry& e = ring[seq & (RingSize - 1)];
+    e.seq.store(0, std::memory_order_relaxed);
+    e.kind = static_cast<u32>(CheckpointKind::Harness);
+    e.a = batch;
+    e.b = dispatches;
+    e.c = 0;
+    e.hash = 0;
+    e.extra = 0;
+    Seal(e, seq);
+    SetCheckpoint(cmdbuf, seq);
 }
 
 void GpuCheckpointsReport(const Instance& instance) {    if (!GpuCheckpointsEnabled()) {

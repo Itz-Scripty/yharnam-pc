@@ -7,6 +7,10 @@
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/texture_cache/image.h"
 
+namespace Vulkan {
+class Scheduler;
+}
+
 namespace Vulkan::HostPasses {
 
 class FsrPass {
@@ -17,7 +21,7 @@ public:
         float rcas_attenuation{0.25f};
     };
 
-    void Create(vk::Device device, VmaAllocator allocator, u32 num_images);
+    void Create(vk::Device device, VmaAllocator allocator, u32 num_images, Scheduler& scheduler);
 
     vk::ImageView Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::Extent2D input_size,
                          vk::Extent2D output_size, Settings settings, bool hdr);
@@ -39,6 +43,7 @@ private:
 
     vk::Device device{};
     u32 num_images{};
+    Scheduler* scheduler{};
 
     vk::UniqueDescriptorSetLayout descriptor_set_layout{};
     vk::UniqueDescriptorSet easu_descriptor_set{};

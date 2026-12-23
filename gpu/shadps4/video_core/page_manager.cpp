@@ -44,6 +44,20 @@
 
 namespace VideoCore {
 
+namespace {
+// Protection changes queued while a caller defers them (PageManager::
+// BeginDeferredProtection): the page-state bookkeeping still happens under the page locks,
+// the kernel call does not. Only the range is queued - the permissions are re-derived from
+// the current page state when the queue is applied, so a change made in between is never
+// overwritten with a stale value. Thread-local: each thread applies its own queue.
+struct DeferredProtect {
+    VAddr address;
+    size_t size;
+};
+thread_local std::vector<DeferredProtect> deferred_protects;
+thread_local u32 deferred_depth = 0;
+} // namespace
+
 constexpr size_t PM_PAGE_SIZE = 4_KB;
 constexpr size_t PM_PAGE_BITS = 12;
 
@@ -66,6 +80,11 @@ struct PageManager::Impl {
 
         Core::MemoryPermission Perms() const noexcept {
             return ReadPerm() | WritePerm();
+        }
+
+        template <bool is_read>
+        u8 Watchers() const noexcept {
+            return is_read ? num_read_watchers : num_write_watchers;
         }
 
         template <s32 delta, bool is_read>
@@ -159,6 +178,43 @@ struct PageManager::Impl {
         return false;
     }
 
+    /// Protect, or queue the range while the caller defers (BeginDeferredProtection).
+    void RequestProtect(VAddr address, size_t size, Core::MemoryPermission perms) {
+        if (deferred_depth != 0) {
+            deferred_protects.push_back({address, size});
+            return;
+        }
+        Protect(address, size, perms);
+    }
+
+    /// Protects a range with the permissions its pages have NOW (after a deferred queue):
+    /// the page state may have changed since the range was queued, so it is re-read under
+    /// the page locks rather than replayed.
+    void ReapplyProtection(VAddr addr, u64 size) {
+        size_t page = addr >> PM_PAGE_BITS;
+        const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
+        if (page >= cached_pages.size() || page_end <= page) {
+            return;
+        }
+        const auto lock_start = locks.begin() + (page / PAGES_PER_LOCK);
+        const auto lock_end = locks.begin() + Common::DivCeil(page_end, PAGES_PER_LOCK);
+        Common::RangeLockGuard lk(lock_start, lock_end);
+        auto perms = cached_pages[page].Perms();
+        u64 range_begin = page;
+        u64 range_bytes = PM_PAGE_SIZE;
+        for (++page; page < page_end; ++page) {
+            const auto new_perms = cached_pages[page].Perms();
+            if (new_perms != perms) {
+                Protect(range_begin << PM_PAGE_BITS, range_bytes, perms);
+                perms = new_perms;
+                range_begin = page;
+                range_bytes = 0;
+            }
+            range_bytes += PM_PAGE_SIZE;
+        }
+        Protect(range_begin << PM_PAGE_BITS, range_bytes, perms);
+    }
+
     template <bool track, bool is_read>
     void UpdatePageWatchers(VAddr addr, u64 size) {
         RENDERER_TRACE;
@@ -179,8 +235,8 @@ struct PageManager::Impl {
         const auto release_pending = [&] {
             if (range_bytes > 0) {
                 RENDERER_TRACE;
-                // Perform pending (un)protect action
-                Protect(range_begin << PM_PAGE_BITS, range_bytes, perms);
+                // Perform pending (un)protect action, or queue it when the caller defers.
+                RequestProtect(range_begin << PM_PAGE_BITS, range_bytes, perms);
                 range_bytes = 0;
                 potential_range_bytes = 0;
             }
@@ -197,6 +253,13 @@ struct PageManager::Impl {
 
         for (; page != page_end; ++page) {
             PageState& state = cached_pages[page];
+            if constexpr (!track) {
+                // Diagnostic for the "Not enough watchers" assert: name the page first.
+                if (state.Watchers<is_read>() == 0) {
+                    LOG_CRITICAL(Render, "Page watcher underflow at {:#x} (read {})",
+                                 page << PM_PAGE_BITS, is_read);
+                }
+            }
 
             // Apply the change to the page state
             const u8 new_count = state.AddDelta<track ? 1 : -1, is_read>();
@@ -503,6 +566,22 @@ void PageManager::UpdatePageWatchers(VAddr addr, u64 size) const {
 template <bool track, bool is_read>
 void PageManager::UpdatePageWatchersForRegion(VAddr base_addr, RegionBits& mask) const {
     impl->UpdatePageWatchersForRegion<track, is_read>(base_addr, mask);
+}
+
+void PageManager::BeginDeferredProtection() {
+    ++deferred_depth;
+}
+
+void PageManager::EndDeferredProtection() {
+    if (deferred_depth == 0 || --deferred_depth != 0) {
+        return;
+    }
+    // Outside every lock of the caller: the queue holds this thread's ranges, and each is
+    // protected with the permissions its pages have now.
+    for (const DeferredProtect& request : deferred_protects) {
+        impl->ReapplyProtection(request.address, request.size);
+    }
+    deferred_protects.clear();
 }
 
 template void PageManager::UpdatePageWatchers<true>(VAddr addr, u64 size) const;

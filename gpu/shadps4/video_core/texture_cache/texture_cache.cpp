@@ -984,17 +984,21 @@ void TextureCache::RefreshImage(Image& image) {
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth, float extra_lod_bias) {
-    // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
-    const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
-                                 u64(std::bit_cast<u32>(extra_lod_bias)));
+    // Compare and plain uses of one S# need separate samplers; so do extra LOD biases, and
+    // the custom border color comes from border_color_base (it was missing from the key).
+    const u64 hash = HashCombine(
+        HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
+                    u64(std::bit_cast<u32>(extra_lod_bias))),
+        XXH3_64bits(&border_color_base, sizeof(border_color_base)));
 
     std::scoped_lock lock{samplers_mutex};
-    const auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border_color_base,
-                                                        is_depth, extra_lod_bias);
+    auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border_color_base,
+                                                 is_depth, extra_lod_bias);
     if (new_sampler) {
-        samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, gc_tick);
+        // The iterator is already the entry: no second hash lookup per sampler per draw.
+        it.value().lru_id = sampler_lru_cache.Insert(hash, gc_tick);
     } else {
-        sampler_lru_cache.Touch(it->second.lru_id, gc_tick);
+        sampler_lru_cache.Touch(it.value().lru_id, gc_tick);
     }
 
     return it->second.Handle();

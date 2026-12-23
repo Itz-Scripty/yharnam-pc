@@ -321,7 +321,12 @@ static void KernelServiceThread(std::stop_token stoken) {
         if (stoken.stop_requested()) break;
         io_context.run();
         io_context.restart();
-        asio_requests = 0;
+        {
+            // A request posted after run() returned but before this store would be wiped:
+            // clear under the same mutex the requesters take (audit: lost wakeup).
+            std::scoped_lock lk{m_asio_req};
+            asio_requests = 0;
+        }
     }
 }
 
